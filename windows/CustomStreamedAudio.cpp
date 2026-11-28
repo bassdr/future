@@ -1199,7 +1199,7 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
             maxLen = std::max(maxLen, ImGui::CalcTextSize(strrchr(f, PATH_SEPARATOR)).x);
         }
     }
-    maxLen = std::min(maxLen, maxNameWidth);
+    maxLen = (std::min)(maxLen, maxNameWidth);
     ImGui::SameLine();
     if (ImGui::Toggle(loopToggleLabels[mLoopIsISamples], &mLoopIsISamples)) {
         FillFanfareMap();
