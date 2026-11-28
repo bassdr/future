@@ -28,6 +28,7 @@ public:
     
     void WriteFile(char* path, const ArchiveDataInfo* data) override;
     void WriteFileUnlocked(char* path, const ArchiveDataInfo* data) override;
+    void RemoveFile(const char* path) override;
 private:
     size_t GetFileSize(HANDLE fileHandle) const;
     HANDLE mArchive = nullptr;

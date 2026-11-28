@@ -41,6 +41,8 @@ class Archive {
     virtual void WriteFile(char* path, const ArchiveDataInfo* data) = 0;
     // Same as `WriteFile` but not thread safe
     virtual void WriteFileUnlocked(char* path, const ArchiveDataInfo* data) = 0;
+    // Threadsafe.
+    virtual void RemoveFile(const char* path) = 0;
     // ZIP will keep the file names valid until the archive is closed so we don't need to free them.
     // MPQ will not so we need to allocate and free the strings.
     std::vector<const char*> files;

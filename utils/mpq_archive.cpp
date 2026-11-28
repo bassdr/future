@@ -135,3 +135,8 @@ void MpqArchive::WriteFileUnlocked(char* path, const ArchiveDataInfo* data) {
         UnmapFile(data->data, data->size);
     }
 }
+
+void MpqArchive::RemoveFile(const char* path) {
+    std::lock_guard<std::mutex> lock(m);
+    SFileRemoveFile(mArchive, path, 0);
+}

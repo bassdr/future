@@ -186,3 +186,11 @@ void ZipArchive::WriteFileUnlocked(char* path, const ArchiveDataInfo* data) {
     zip_int64_t rv = zip_file_add(mArchive, path, source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8);
     zip_set_file_compression(mArchive, rv, ZIP_CM_STORE, 0);
 }
+
+void ZipArchive::RemoveFile(const char* path) {
+    std::lock_guard<std::mutex> lock(m);
+    const zip_int64_t index = zip_name_locate(mArchive, path, 0);
+    if (index >= 0) {
+        zip_delete(mArchive, index);
+    }
+}

@@ -30,6 +30,7 @@
 #include <cmath>
 #include <thread>
 #include <filesystem>
+#include <unordered_set>
 #include <opus/opus.h>
 #include <opus/opusenc.h>
 
@@ -1007,7 +1008,123 @@ static void ProcessAudioFile(std::vector<char*>* fileQueue, std::unordered_map<c
     }
 }
 
-static void PackFilesMgrWorker(std::vector<char*>* fileQueue, std::unordered_map<char*, SeqMetaInfo>* fanfareMap, bool* threadStarted, bool* threadDone, CustomStreamedAudioWindow* thisx) {
+static std::string SeqXmlPath(const std::string& name, bool fanfare) {
+    return std::string(seqXmlBase) + name + (fanfare ? "_SEQ.xml_fanfare" : "_SEQ.xml");
+}
+
+static std::string SampleXmlPath(const std::string& name) {
+    return std::string(sampleXmlBase) + name + "_SAMPLE.xml";
+}
+
+static std::string FontXmlPath(const std::string& name) {
+    return std::string(fontXmlBase) + name + "_FONT.xml";
+}
+
+// `names` guards the read: libzip crashes on a missing entry.
+static bool ReadArchiveXml(Archive* a, const std::unordered_set<std::string>& names, const std::string& path, tinyxml2::XMLDocument* doc) {
+    if (!names.contains(path)) {
+        return false;
+    }
+    size_t size = 0;
+    void* data = a->ReadFile(path.c_str(), &size);
+    if (data == nullptr) {
+        return false;
+    }
+    const bool parsed = doc->Parse(static_cast<const char*>(data), size) == tinyxml2::XML_SUCCESS;
+    free(data);
+    return parsed;
+}
+
+static void WriteArchiveXml(Archive* a, std::string path, const tinyxml2::XMLDocument& doc) {
+    tinyxml2::XMLPrinter p;
+    doc.Print(&p);
+    WriteFileData(path.data(), (void*)p.CStr(), p.CStrSize() - 1, a);
+}
+
+static std::unordered_set<std::string> ListArchiveFiles(Archive* a) {
+    a->GenFileList();
+    return std::unordered_set<std::string>(a->files.begin(), a->files.end());
+}
+
+// Mirrors what `CreateSampleXml` and `CreateSequenceXml` write for these fields; everything else is left as packed.
+static void RewriteArchiveSong(Archive* a, const std::unordered_set<std::string>& names, const ArchiveSong& song) {
+    const uint64_t loopStart = song.loopStart > song.numFrames ? 0 : song.loopStart;
+    const uint64_t loopEnd = (song.loopEnd == 0 || song.loopEnd > song.numFrames) ? song.numFrames : song.loopEnd;
+    const std::array<std::string, 2> sampleNames = { song.stereo ? song.name + "_L" : song.name, song.name + "_R" };
+
+    for (size_t i = 0; i < (song.stereo ? 2 : 1); i++) {
+        const std::string samplePath = SampleXmlPath(sampleNames[i]);
+        tinyxml2::XMLDocument doc;
+        if (!ReadArchiveXml(a, names, samplePath, &doc)) {
+            continue;
+        }
+        tinyxml2::XMLElement* loop = tinyxml2::XMLHandle(doc).FirstChildElement("Sample").FirstChildElement("ADPCMLoop").ToElement();
+        if (loop == nullptr) {
+            continue;
+        }
+        loop->SetAttribute("Start", loopStart);
+        loop->SetAttribute("End", loopEnd);
+        loop->SetAttribute("Count", song.fanfare ? 0 : -1);
+        WriteArchiveXml(a, samplePath, doc);
+    }
+
+    const std::string oldSeqPath = SeqXmlPath(song.name, song.wasFanfare);
+    tinyxml2::XMLDocument doc;
+    if (!ReadArchiveXml(a, names, oldSeqPath, &doc) || doc.RootElement() == nullptr) {
+        return;
+    }
+    tinyxml2::XMLElement* seq = doc.RootElement();
+    seq->SetAttribute("Looped", !song.fanfare);
+    if (song.fadeInSeconds > 0.0f) {
+        seq->SetAttribute("FadeIn", song.fadeInSeconds);
+    } else {
+        seq->DeleteAttribute("FadeIn");
+    }
+    if (song.fadeOutSeconds > 0.0f) {
+        seq->SetAttribute("FadeOut", song.fadeOutSeconds);
+    } else {
+        seq->DeleteAttribute("FadeOut");
+    }
+    if (song.fanfare != song.wasFanfare) {
+        a->RemoveFile(oldSeqPath.c_str());
+    }
+    WriteArchiveXml(a, SeqXmlPath(song.name, song.fanfare), doc);
+}
+
+static void UpdateArchiveSongs(Archive* a, const std::vector<ArchiveSong>& songs, const std::vector<char*>& fileQueue) {
+    std::unordered_set<std::string> queuedNames;
+    for (const auto f : fileQueue) {
+        queuedNames.insert(strrchr(f, PATH_SEPARATOR) + 1);
+    }
+    const std::unordered_set<std::string> names = ListArchiveFiles(a);
+    for (const auto& song : songs) {
+        if (queuedNames.contains(song.name)) {
+            // The new file is packed over this song; drop both sequence names so a stale one can't outlive it.
+            a->RemoveFile(SeqXmlPath(song.name, false).c_str());
+            a->RemoveFile(SeqXmlPath(song.name, true).c_str());
+        } else if (song.edited) {
+            RewriteArchiveSong(a, names, song);
+        }
+    }
+}
+
+static void PackFilesMgrWorker(std::vector<char*>* fileQueue, std::unordered_map<char*, SeqMetaInfo>* fanfareMap, bool* threadStarted, bool* threadDone, CustomStreamedAudioWindow* thisx, std::vector<ArchiveSong> archiveSongs, std::string archivePath) {
+    if (!archivePath.empty()) {
+        std::error_code ec;
+        const std::filesystem::path savePath = thisx->GetSavePath();
+        const bool sameFile = std::filesystem::exists(savePath, ec) && std::filesystem::equivalent(archivePath, savePath, ec);
+        if (!sameFile) {
+            std::filesystem::copy_file(archivePath, savePath, std::filesystem::copy_options::overwrite_existing, ec);
+        }
+        if (ec) {
+            ShowErrorBox("Pack Archive", "Could not copy the opened archive to the save path.");
+            ClearFileQueue(fileQueue);
+            *threadStarted = false;
+            *threadDone = true;
+            return;
+        }
+    }
+
     std::unique_ptr<Archive> a;
     switch (thisx->GetRadioState()) {
         case 1: {
@@ -1018,6 +1135,10 @@ static void PackFilesMgrWorker(std::vector<char*>* fileQueue, std::unordered_map
             a = std::make_unique<ZipArchive>(thisx->GetSavePath());
             break;
         }
+    }
+
+    if (!archiveSongs.empty()) {
+        UpdateArchiveSongs(a.get(), archiveSongs, *fileQueue);
     }
 
     const unsigned int numThreads = std::thread::hardware_concurrency();
@@ -1072,7 +1193,109 @@ static bool FillFileCallback(char* path) {
     return false;
 }
 
+bool CustomStreamedAudioWindow::LoadArchiveSongs(const char* path) {
+    ZipArchive a(path);
+    if (!a.IsArchiveOpen()) {
+        return false;
+    }
+    const std::unordered_set<std::string> names = ListArchiveFiles(&a);
+    mArchiveSongs.clear();
+    mUnreadSongs = 0;
+
+    for (const auto& file : names) {
+        if (!file.starts_with(seqXmlBase)) {
+            continue;
+        }
+        ArchiveSong song{};
+        if (file.ends_with("_SEQ.xml")) {
+            song.fanfare = false;
+        } else if (file.ends_with("_SEQ.xml_fanfare")) {
+            song.fanfare = true;
+        } else {
+            continue;
+        }
+        song.wasFanfare = song.fanfare;
+        const size_t suffixLen = song.fanfare ? sizeof("_SEQ.xml_fanfare") - 1 : sizeof("_SEQ.xml") - 1;
+        song.name = file.substr(sizeof(seqXmlBase) - 1, file.size() - (sizeof(seqXmlBase) - 1) - suffixLen);
+
+        tinyxml2::XMLDocument seqDoc;
+        if (!ReadArchiveXml(&a, names, file, &seqDoc) || seqDoc.RootElement() == nullptr) {
+            mUnreadSongs++;
+            continue;
+        }
+        const tinyxml2::XMLElement* seq = seqDoc.RootElement();
+        if (!seq->BoolAttribute("Streamed")) {
+            continue;
+        }
+        song.stereo = seq->BoolAttribute("Stereo");
+        song.fadeInSeconds = seq->FloatAttribute("FadeIn");
+        song.fadeOutSeconds = seq->FloatAttribute("FadeOut");
+
+        tinyxml2::XMLDocument sampleDoc;
+        tinyxml2::XMLDocument fontDoc;
+        const std::string sampleName = song.stereo ? song.name + "_L" : song.name;
+        if (!ReadArchiveXml(&a, names, SampleXmlPath(sampleName), &sampleDoc) || !ReadArchiveXml(&a, names, FontXmlPath(song.name), &fontDoc)) {
+            mUnreadSongs++;
+            continue;
+        }
+        const tinyxml2::XMLElement* sample = sampleDoc.RootElement();
+        const tinyxml2::XMLElement* loop = tinyxml2::XMLConstHandle(sampleDoc).FirstChildElement("Sample").FirstChildElement("ADPCMLoop").ToElement();
+        const tinyxml2::XMLElement* note = tinyxml2::XMLConstHandle(fontDoc).FirstChildElement("SoundFont").FirstChildElement("Instruments")
+            .FirstChildElement("Instrument").FirstChildElement("NormalNotesSound").ToElement();
+        if (loop == nullptr || note == nullptr) {
+            mUnreadSongs++;
+            continue;
+        }
+        // Inverts `CreateSampleXml` (Size is 2 bytes per frame) and `CreateFontXml` (Tuning is the rate over 32 kHz).
+        song.numFrames = sample->Unsigned64Attribute("Size") / 2;
+        song.sampleRate = static_cast<uint64_t>(std::llround(note->FloatAttribute("Tuning") * 32000.0f));
+        if (song.numFrames == 0 || song.sampleRate == 0) {
+            mUnreadSongs++;
+            continue;
+        }
+        song.loopStart = loop->Unsigned64Attribute("Start");
+        const uint64_t loopEnd = loop->Unsigned64Attribute("End");
+        song.loopEnd = loopEnd >= song.numFrames ? 0 : loopEnd;
+        mArchiveSongs.push_back(song);
+    }
+    std::sort(mArchiveSongs.begin(), mArchiveSongs.end(), [](const ArchiveSong& a, const ArchiveSong& b) {
+        return a.name < b.name;
+    });
+    return true;
+}
+
+void CustomStreamedAudioWindow::OpenExistingArchive() {
+    char* path = nullptr;
+    if (!GetOpenFilePath(&path, FileBoxType::Archive) || path == nullptr) {
+        delete[] path;
+        return;
+    }
+    std::string ext = std::filesystem::path(path).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+    if (ext != ".o2r" && ext != ".zip") {
+        ShowErrorBox("Open Archive", "Only O2R archives can be reopened.");
+        delete[] path;
+        return;
+    }
+    if (!LoadArchiveSongs(path)) {
+        ShowErrorBox("Open Archive", "Could not open the archive.");
+        delete[] path;
+        return;
+    }
+    mArchivePath = path;
+    ClearSaveBuff();
+    mSavePath = path;
+    mRadioState = 2;
+    mThreadIsDone = false;
+}
+
 void CustomStreamedAudioWindow::DrawWindow() {
+    if (mThreadIsDone && mReloadArchive) {
+        mReloadArchive = false;
+        mArchivePath = mSavePath;
+        LoadArchiveSongs(mSavePath);
+    }
+
     ImGui::Begin("Create Custom Streamed Audio", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove);
     ImGui::SetWindowSize(ImGui::GetMainViewport()->Size);
     ImGui::SetWindowPos(ImGui::GetMainViewport()->Pos);
@@ -1103,6 +1326,12 @@ void CustomStreamedAudioWindow::DrawWindow() {
         mThreadIsDone = false;
     }
 
+    ImGui::SameLine();
+    if (ImGui::Button("Open Archive")) {
+        OpenExistingArchive();
+    }
+    ImGui::SetItemTooltip("Edit the songs of an O2R made with this tool.\nTheir audio is kept as is: only loop points, fades and fanfare are rewritten.");
+
     if (mPathBuff != nullptr) {
         if (mThreadIsDone) {
             ImGui::Text("Packing complete. Files saved in the \"custom\" folder in the program's directory");
@@ -1114,9 +1343,11 @@ void CustomStreamedAudioWindow::DrawWindow() {
     }
 
     ImGui::SameLine();
+    ImGui::BeginDisabled(!mArchivePath.empty());
     ImGui::RadioButton("OTR", &mRadioState, 1);
     ImGui::SameLine();
     ImGui::RadioButton("O2R", &mRadioState, 2);
+    ImGui::EndDisabled();
 
     ImGui::SameLine();
     ImGui::Checkbox("Transcode to opus", &mTranscodeToOpus);
@@ -1136,15 +1367,28 @@ void CustomStreamedAudioWindow::DrawWindow() {
         ImGui::Text("Archive save path: %s", mSavePath);
     }
 
-    if (!mFileQueue.empty() && mPathBuff != nullptr) {
-        if (mSavePath != nullptr) {
-            if (ImGui::Button("Pack Archive")) {
-                mThreadStarted = true;
-                mThreadIsDone = false;
-                filesProcessed = 0;
-                std::thread packFilesMgrThread(PackFilesMgrWorker, &mFileQueue, &mSeqMetaMap, &mThreadStarted, &mThreadIsDone, this);
-                packFilesMgrThread.detach();
-            }
+    if (!mArchivePath.empty()) {
+        ImGui::Text("Editing %s: %zu songs", mArchivePath.c_str(), mArchiveSongs.size());
+        if (mThreadIsDone) {
+            ImGui::SameLine();
+            ImGui::TextUnformatted("- saved");
+        }
+        if (mUnreadSongs != 0) {
+            ImGui::SameLine();
+            ImGui::Text("(%zu could not be read and are left as they are)", mUnreadSongs);
+        }
+    }
+
+    const bool hasNewFiles = !mFileQueue.empty() && mPathBuff != nullptr;
+    const bool hasEdits = std::any_of(mArchiveSongs.begin(), mArchiveSongs.end(), [](const ArchiveSong& song) { return song.edited; });
+    if ((hasNewFiles || hasEdits) && mSavePath != nullptr) {
+        if (ImGui::Button("Pack Archive")) {
+            mThreadStarted = true;
+            mThreadIsDone = false;
+            mReloadArchive = !mArchivePath.empty();
+            filesProcessed = 0;
+            std::thread packFilesMgrThread(PackFilesMgrWorker, &mFileQueue, &mSeqMetaMap, &mThreadStarted, &mThreadIsDone, this, mArchiveSongs, mArchivePath);
+            packFilesMgrThread.detach();
         }
     }
 
@@ -1180,8 +1424,41 @@ static constexpr std::array<const char*, 2> loopToggleLabels = {
     "Loop Times in Samples",
 };
 
+static void DrawTruncatedName(const char* name, float maxWidth) {
+    size_t len = strlen(name);
+    auto displayNameBuf = std::make_unique<char[]>(len + 4);
+    char* displayName = displayNameBuf.get();
+    strncpy(displayName, name, len + 1);
+    bool truncated = false;
+    while (len > 0 && ImGui::CalcTextSize(displayName).x > maxWidth) {
+        displayName[len - 1] = '\0';
+        --len;
+        truncated = true;
+    }
+    if (truncated) {
+        displayName[len] = '.';
+        displayName[len+1] = '.';
+        displayName[len+2] = '.';
+        displayName[len+3] = '\0';
+    }
+    ImGui::Text("%s", displayName);
+}
+
+// Archive songs keep their loop points in samples, so an untouched value survives a save exactly whichever unit is shown.
+static bool DrawArchiveLoopPoint(const char* id, uint64_t* sample, uint64_t sampleRate, bool inSamples) {
+    if (inSamples) {
+        return ImGui::InputScalar(id, ImGuiDataType_U64, sample);
+    }
+    float seconds = static_cast<float>(*sample) / static_cast<float>(sampleRate);
+    if (!ImGui::InputScalar(id, ImGuiDataType_Float, &seconds)) {
+        return false;
+    }
+    *sample = static_cast<uint64_t>((std::max)(seconds, 0.0f) * static_cast<float>(sampleRate));
+    return true;
+}
+
 void CustomStreamedAudioWindow::DrawPendingFilesList() {
-    if (mFileQueue.empty()) {
+    if (mFileQueue.empty() && mArchiveSongs.empty()) {
         return;
     }
 
@@ -1198,6 +1475,9 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
         if (((uintptr_t)f & 1) != 1) {
             maxLen = std::max(maxLen, ImGui::CalcTextSize(strrchr(f, PATH_SEPARATOR)).x);
         }
+    }
+    for (const auto& song : mArchiveSongs) {
+        maxLen = std::max(maxLen, ImGui::CalcTextSize(song.name.c_str()).x);
     }
     maxLen = (std::min)(maxLen, maxNameWidth);
     ImGui::SameLine();
@@ -1234,6 +1514,41 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
     const ImGuiDataType type = mLoopIsISamples ? ImGuiDataType_S32 : ImGuiDataType_Float;
     ImGui::BeginChild("File List", {}, 0, 0);
 
+    for (auto& song : mArchiveSongs) {
+        const float scroll = ImGui::GetScrollY();
+        const float cursorPosY = ImGui::GetCursorPosY();
+        if ((cursorPosY < scroll) || (cursorPosY > (scroll + windowHeight))) {
+            ImGui::NewLine();
+            continue;
+        }
+        ImGui::PushID(song.name.c_str());
+        DrawTruncatedName(song.name.c_str(), maxNameWidth);
+        ImGui::SameLine(totalPadding);
+        ImGui::SetCursorPosX(startPos);
+        ImGui::PushItemWidth(fiveCharsWidth.x);
+        song.edited |= DrawArchiveLoopPoint("##start", &song.loopStart, song.sampleRate, mLoopIsISamples);
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(endPos);
+        song.edited |= DrawArchiveLoopPoint("##end", &song.loopEnd, song.sampleRate, mLoopIsISamples);
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(fadeInPos);
+        if (ImGui::InputFloat("##fadein", &song.fadeInSeconds, 0.0f, 0.0f, "%.2f")) {
+            song.fadeInSeconds = std::clamp(song.fadeInSeconds, 0.0f, 60.0f);
+            song.edited = true;
+        }
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(fadeOutPos);
+        if (ImGui::InputFloat("##fadeout", &song.fadeOutSeconds, 0.0f, 0.0f, "%.2f")) {
+            song.fadeOutSeconds = std::clamp(song.fadeOutSeconds, 0.0f, 60.0f);
+            song.edited = true;
+        }
+        ImGui::SameLine();
+        ImGui::PopItemWidth();
+        ImGui::SetCursorPosX(fanfareStartPos);
+        song.edited |= ImGui::Checkbox("##ff", &song.fanfare);
+        ImGui::PopID();
+    }
+
     for (const auto s : mFileQueue) {
         if (((uintptr_t)s & 1) == 1) {
             continue;
@@ -1249,9 +1564,6 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
         char* fileName = strrchr(s, PATH_SEPARATOR);
         fileName++;
         size_t len = strlen(fileName);
-        auto displayNameBuf = std::make_unique<char[]>(len + 4);
-        char* displayName = displayNameBuf.get();
-        strncpy(displayName, fileName, len + 1);
         auto checkboxTag = std::make_unique<char[]>(len + sizeof("Fanfare##") + 1);
         auto loopStartTag = std::make_unique<char[]>(len + sizeof("Loop Start##") + 1);
         auto loopEndTag = std::make_unique<char[]>(len + sizeof("Loop End##") + 1);
@@ -1262,20 +1574,7 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
         auto fadeOutTag = std::make_unique<char[]>(len + sizeof("##fadeout") + 1);
         sprintf(fadeInTag.get(), "##fadein%s", fileName);
         sprintf(fadeOutTag.get(), "##fadeout%s", fileName);
-        bool truncated = false;
-        while (len > 0 && ImGui::CalcTextSize(displayName).x > maxNameWidth) {
-            displayName[len - 1] = '\0';
-            --len;
-            truncated = true;
-        }
-        if (truncated) {
-            displayName[len] = '.';
-            displayName[len+1] = '.';
-            displayName[len+2] = '.';
-            displayName[len+3] = '\0';
-            len += 3;
-        }
-        ImGui::Text("%s", displayName);
+        DrawTruncatedName(fileName, maxNameWidth);
         ImGui::SameLine(totalPadding);
         ImGui::SetCursorPosX(startPos);
         ImGui::PushItemWidth(fiveCharsWidth.x);
