@@ -1185,17 +1185,21 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
         return;
     }
 
-    const ImVec2 fiveCharsWidth = ImGui::CalcTextSize("00000000");
+    const ImVec2 fiveCharsWidth = ImGui::CalcTextSize("0000000");
     const ImVec2 labelWidth = ImGui::CalcTextSize(loopToggleLabels[0]);
     ImGui::TextUnformatted("Files to Pack:");
 
     const float windowHeight = ImGui::GetWindowHeight();
+    const float windowWidth = ImGui::GetWindowWidth();
+    const float controlsWidth = ImGui::CalcTextSize("Loop Start ").x + ImGui::CalcTextSize("Loop End ").x + ImGui::CalcTextSize("Fade In (s) ").x + ImGui::CalcTextSize("Fade Out (s) ").x + ImGui::CalcTextSize("Fanfare ").x;
+    const float maxNameWidth = windowWidth - controlsWidth - 50.f - ImGui::CalcTextSize("... ").x;
     float maxLen = 0;
     for (auto f : mFileQueue) {
-        if ((uintptr_t)f & 1 != 1) {
+        if (((uintptr_t)f & 1) != 1) {
             maxLen = std::max(maxLen, ImGui::CalcTextSize(strrchr(f, PATH_SEPARATOR)).x);
         }
     }
+    maxLen = std::min(maxLen, maxNameWidth);
     ImGui::SameLine();
     if (ImGui::Toggle(loopToggleLabels[mLoopIsISamples], &mLoopIsISamples)) {
         FillFanfareMap();
@@ -1204,13 +1208,13 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
     //if (labelWidth.x >   maxLen) {
     //    totalPadding += labelWidth.x;
     //}
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + totalPadding);
-    ImGui::SameLine();
+    // ImGui::SetCursorPosX(ImGui::GetCursorPosX() + totalPadding);
+    ImGui::SameLine(maxLen + ImGui::CalcTextSize("... ").x);
     const float startPos = ImGui::GetCursorPosX();
     ImGui::TextUnformatted("Loop Start");
     ImGui::SameLine();
     const float endPos = ImGui::GetCursorPosX();
-    ImGui::TextUnformatted("LoopEnd");
+    ImGui::TextUnformatted("Loop End");
     ImGui::SameLine();
     const float fadeInPos = ImGui::GetCursorPosX();
     ImGui::TextUnformatted("Fade In (s)");
@@ -1231,7 +1235,7 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
     ImGui::BeginChild("File List", {}, 0, 0);
 
     for (const auto s : mFileQueue) {
-        if ((uintptr_t)s & 1 == 1) {
+        if (((uintptr_t)s & 1) == 1) {
             continue;
         }
         const float scroll = ImGui::GetScrollY();
@@ -1245,6 +1249,9 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
         char* fileName = strrchr(s, PATH_SEPARATOR);
         fileName++;
         size_t len = strlen(fileName);
+        auto displayNameBuf = std::make_unique<char[]>(len + 4);
+        char* displayName = displayNameBuf.get();
+        strncpy(displayName, fileName, len + 1);
         auto checkboxTag = std::make_unique<char[]>(len + sizeof("Fanfare##") + 1);
         auto loopStartTag = std::make_unique<char[]>(len + sizeof("Loop Start##") + 1);
         auto loopEndTag = std::make_unique<char[]>(len + sizeof("Loop End##") + 1);
@@ -1255,7 +1262,20 @@ void CustomStreamedAudioWindow::DrawPendingFilesList() {
         auto fadeOutTag = std::make_unique<char[]>(len + sizeof("##fadeout") + 1);
         sprintf(fadeInTag.get(), "##fadein%s", fileName);
         sprintf(fadeOutTag.get(), "##fadeout%s", fileName);
-        ImGui::Text("%s", fileName);       
+        bool truncated = false;
+        while (len > 0 && ImGui::CalcTextSize(displayName).x > maxNameWidth) {
+            displayName[len - 1] = '\0';
+            --len;
+            truncated = true;
+        }
+        if (truncated) {
+            displayName[len] = '.';
+            displayName[len+1] = '.';
+            displayName[len+2] = '.';
+            displayName[len+3] = '\0';
+            len += 3;
+        }
+        ImGui::Text("%s", displayName);
         ImGui::SameLine(totalPadding);
         ImGui::SetCursorPosX(startPos);
         ImGui::PushItemWidth(fiveCharsWidth.x);
