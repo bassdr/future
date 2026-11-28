@@ -3,7 +3,9 @@
 
 #include "WindowBase.h"
 #include "threadSafeQueue.h"
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 typedef union IntFloat {
     float f;
@@ -18,6 +20,22 @@ typedef struct SeqMetaInfo {
     bool fanfare;
 } SeqMetaInfo;
 
+// A song already packed in an opened archive. Its audio is never re-encoded; saving only rewrites its XMLs.
+typedef struct ArchiveSong {
+    std::string name;
+    uint64_t numFrames;
+    uint64_t sampleRate;
+    uint64_t loopStart;
+    // 0 loops at the end of the song.
+    uint64_t loopEnd;
+    float fadeInSeconds;
+    float fadeOutSeconds;
+    bool stereo;
+    bool fanfare;
+    bool wasFanfare;
+    bool edited;
+} ArchiveSong;
+
 class CustomStreamedAudioWindow : public WindowBase {
 public:
     CustomStreamedAudioWindow() = default;
@@ -29,12 +47,18 @@ public:
     bool GetTranscode() const;
 private:
     void DrawPendingFilesList();
+    void OpenExistingArchive();
+    bool LoadArchiveSongs(const char* path);
     void ClearPathBuff();
     void ClearSaveBuff();
     void ClearFanfareMap();
     void FillFanfareMap();
     std::vector<char*> mFileQueue;
     std::unordered_map<char*, SeqMetaInfo> mSeqMetaMap;
+    std::vector<ArchiveSong> mArchiveSongs;
+    std::string mArchivePath;
+    size_t mUnreadSongs = 0;
+    bool mReloadArchive = false;
     char* mPathBuff = nullptr;
     char* mSavePath = nullptr;
     unsigned int fileCount = 0;

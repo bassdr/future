@@ -39,6 +39,7 @@ public:
 
     void WriteFile(char* path, const ArchiveDataInfo* data) override;
     void WriteFileUnlocked(char* path, const ArchiveDataInfo* data) override;
+    void RemoveFile(const char* path) override;
 private:
     std::vector<void*> mCopiedData;
     std::vector<MappedFileInfo> mMemoryMaps;
